@@ -1,0 +1,202 @@
+let
+    // =============================================
+    // 1. FILE PATH (MAC SAFE)
+    // =============================================
+    SourceFilePath =
+        "/Users/mohamedshams/work/SEARCH ENGINE FOR THE CONTRACTORS/Contractors AMC Tracker 2026.xlsm",
+
+    OverdueDays = 14,
+
+    // =============================================
+    // 2. LOAD WORKBOOK
+    // =============================================
+    SourceWorkbook =
+        Excel.Workbook(
+            File.Contents(SourceFilePath),
+            null,
+            true
+        ),
+
+    SheetsOnly =
+        Table.SelectRows(SourceWorkbook, each [Kind] = "Sheet"),
+
+    ExcludedSheets =
+        {"Search","Dashboard","Settings","README","Read Me","Formula","Referral"},
+
+    DataSheets =
+        Table.SelectRows(SheetsOnly, each not List.Contains(ExcludedSheets, [Name])),
+
+    // =============================================
+    // 3. CLEANING FUNCTIONS
+    // =============================================
+
+    CleanText = (x as any) as text =>
+        let
+            t = if x=null then "" else Text.From(x),
+            c = Text.Clean(t),
+            trim = Text.Trim(c)
+        in trim,
+
+    CleanIqama = (x as any) as text =>
+        let
+            t = CleanText(x)
+        in if Text.EndsWith(t,".0") then Text.BeforeDelimiter(t,".0") else t,
+
+    CleanStatus = (x as any) as text =>
+        let
+            raw = Text.Upper(CleanText(x))
+        in
+            if raw="" then "Not Assigned"
+            else if raw="FIT" then "Fit"
+            else if raw="UNFIT" then "Unfit"
+            else if Text.Contains(raw,"FURTHER") then "For Further Evaluation"
+            else if Text.Contains(raw,"CLINIC") and Text.Contains(raw,"VISIT") then "Clinic Visit"
+            else "Unknown",
+
+    CleanCompany = (x as any) as text =>
+        let
+            s = Text.Upper(CleanText(x)),
+            s2 = Text.Replace(s,"-"," "),
+            s3 = Text.Combine(List.Select(Text.Split(s2," "), each _<>"")," ")
+        in s3,
+
+    ToDate = (x as any) as nullable date =>
+        try Date.From(x) otherwise null,
+
+    // =============================================
+    // 4. COLUMN STANDARDIZATION
+    // =============================================
+    StandardizeColumnName = (col as any) as text =>
+        let
+            c = Text.Upper(CleanText(col))
+        in
+            if c="" then "Unused"
+            else if c="IQAMA" or c="ID" or c="IQAMA / ID" then "Iqama"
+            else if c="NAME" or c="EMP NAME" then "Name"
+            else if c="COMPANY" then "Company"
+            else if c="DATE AMC" or c="AMC DATE" then "Date AMC"
+            else if c="DATE REVIEWED" or c="REVIEW DATE" then "Date reviewed"
+            else if c="STATUS" then "Raw Status"
+            else if c="COMMENTS" then "Comments"
+            else if c="NURSE" or c="NURSE 1" then "Nurse 1"
+            else col,
+
+    RequiredColumns =
+        {
+            "SourceSheet","Iqama","Name","Company",
+            "Date AMC","Date reviewed","Raw Status","Comments","Nurse 1"
+        },
+
+    EnsureColumns = (tbl as table, cols as list) =>
+        List.Accumulate(cols, tbl,
+            (state,current) =>
+                if Table.HasColumns(state,current)
+                then state
+                else Table.AddColumn(state,current, each null)
+        ),
+
+    // =============================================
+    // 5. TRANSFORM EACH SHEET
+    // =============================================
+    TransformSheet = (tbl as table, sheetName as text) =>
+        let
+            Promote = try Table.PromoteHeaders(tbl) otherwise tbl,
+
+            Rename =
+                Table.TransformColumnNames(
+                    Promote,
+                    each StandardizeColumnName(_)
+                ),
+
+            AddSource =
+                Table.AddColumn(Rename,"SourceSheet",each sheetName),
+
+            Ensure =
+                EnsureColumns(AddSource,RequiredColumns),
+
+            Keep =
+                Table.SelectColumns(Ensure,RequiredColumns),
+
+            RemoveEmpty =
+                Table.SelectRows(
+                    Keep,
+                    each CleanIqama([Iqama])<>"" or CleanText([Name])<>""
+                )
+        in RemoveEmpty,
+
+    // =============================================
+    // 6. COMBINE ALL SHEETS
+    // =============================================
+    AddTables =
+        Table.AddColumn(
+            DataSheets,
+            "Data",
+            each TransformSheet([Data],[Name])
+        ),
+
+    Combined =
+        Table.Combine(AddTables[Data]),
+
+    // =============================================
+    // 7. FINAL CLEANING
+    // =============================================
+    Cleaned =
+        Table.TransformColumns(
+            Combined,
+            {
+                {"Iqama", each CleanIqama(_), type text},
+                {"Name", each CleanText(_), type text},
+                {"Company", each CleanCompany(_), type text},
+                {"Raw Status", each CleanText(_), type text},
+                {"Comments", each CleanText(_), type text},
+                {"Nurse 1", each CleanText(_), type text},
+                {"Date AMC", each ToDate(_), type date},
+                {"Date reviewed", each ToDate(_), type date}
+            }
+        ),
+
+    AddStatus =
+        Table.AddColumn(
+            Cleaned,
+            "CleanStatus",
+            each CleanStatus([Raw Status]),
+            type text
+        ),
+
+    AddYear =
+        Table.AddColumn(
+            AddStatus,
+            "AMC Year",
+            each if [Date AMC]=null then null else Date.Year([Date AMC]),
+            Int64.Type
+        ),
+
+    AddDays =
+        Table.AddColumn(
+            AddYear,
+            "Days Since Review",
+            each if [Date reviewed]=null then null else Duration.Days(Date.From(DateTime.LocalNow()) - [Date reviewed]),
+            Int64.Type
+        ),
+
+    AddOverdue =
+        Table.AddColumn(
+            AddDays,
+            "Overdue Flag",
+            each
+                if ([CleanStatus]="Clinic Visit" or [CleanStatus]="For Further Evaluation")
+                and [Days Since Review]<>null
+                and [Days Since Review]>OverdueDays
+                then "Overdue"
+                else "Not Overdue"
+        ),
+
+    AddSearch =
+        Table.AddColumn(
+            AddOverdue,
+            "Search_All_Text",
+            each Text.Upper(Text.Combine(Record.FieldValues(_)," | "))
+        )
+
+in
+    AddSearch
